@@ -2,6 +2,7 @@
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
+import CompilerPluginSupport
 
 let package = Package(
     name: "MIOCoreData",
@@ -12,6 +13,7 @@ let package = Package(
     products: [
         .library(name: "CoreDataSwift", targets: ["CoreDataSwift"]),
         .library(name: "MIOCoreData", targets: ["MIOCoreData"]),
+        .library(name: "MIOCoreDataMacros", targets: ["MIOCoreDataMacros"]),
     ],
     dependencies: [
         // Dependencies declare other packages that this package depends on.
@@ -19,7 +21,8 @@ let package = Package(
         // TEMP-LOCAL: wasm spike — local MIOCore has WASI gates; restore the github URL before committing
         .package( url: "https://github.com/miolabs/MIOCore.git", from: "2.0.4" ),
         .package( url: "https://github.com/apple/swift-argument-parser", from: "1.5.0" ),
-        .package( url: "https://github.com/miolabs/MIOCoreDataTools.git", branch: "main" )
+        .package( url: "https://github.com/miolabs/MIOCoreDataTools.git", branch: "main" ),
+        .package( url: "https://github.com/apple/swift-syntax.git", from: "509.0.0" )
     ],
     targets: [
         .target(
@@ -50,6 +53,25 @@ let package = Package(
         ),
         .testTarget(
             name: "AppleCoreDataTests"
+        ),
+        .macro(
+            name: "MIOCoreDataMacrosPlugin",
+            dependencies: [
+                .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
+                .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+            ]
+        ),
+        .target(
+            name: "MIOCoreDataMacros",
+            dependencies: ["MIOCoreDataMacrosPlugin"]
+        ),
+        .testTarget(
+            name: "MIOCoreDataMacrosTests",
+            dependencies: [
+                "MIOCoreDataMacros",
+                "MIOCoreDataMacrosPlugin",
+                .product(name: "SwiftSyntaxMacrosTestSupport", package: "swift-syntax"),
+            ]
         )
     ]
 )

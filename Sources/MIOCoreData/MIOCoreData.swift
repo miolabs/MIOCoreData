@@ -6,6 +6,7 @@
 //
 
 #if !APPLE_CORE_DATA
+
 @_exported import CoreDataSwift
 
 public typealias NSPredicate = MIOPredicate
