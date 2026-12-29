@@ -63,12 +63,18 @@ extension Notification.Name
 {
     public static let NSManagedObjectContextWillSave = Notification.Name("NSManagedObjectContextWillSaveNotification")
     public static let NSManagedObjectContextDidSave = Notification.Name("NSManagedObjectContextDidSaveNotification")
+    /// Posted by mergeChanges(fromRemoteContextSave:into:) with the objects
+    /// the merge touched in that context. NOTE: unlike Apple's, it is not
+    /// posted for the context's own edits yet.
+    public static let NSManagedObjectContextObjectsDidChange = Notification.Name("NSObjectsChangedInManagingContextNotification")
 }
 
-// userInfo keys of the DidSave notification; the values are Set<NSManagedObject>
+// userInfo keys of the DidSave and ObjectsDidChange notifications; the
+// values are Set<NSManagedObject>
 public let NSInsertedObjectsKey = "inserted"
 public let NSUpdatedObjectsKey = "updated"
 public let NSDeletedObjectsKey = "deleted"
+public let NSRefreshedObjectsKey = "refreshed"
 
 /// Carries a non-Sendable value across a @Sendable boundary. Used for perform
 /// blocks: corelibs-libdispatch marks DispatchQueue.async's closure @Sendable,
@@ -236,20 +242,135 @@ open class NSManagedObjectContext : NSObject
                 throw NSManagedObjectContextError.temporaryObjectUnavailable(objectID.uriString)
             }
 
-            //FIX: let objectClass = NSClassFromString(objectID.entity.name!) as! NSManagedObject.Type -> Doesn't work on Linux
-            let objectClass = _MIOCoreClassFromString(objectID.entity.name!) as! NSManagedObject.Type
-            obj = objectClass.init()
-            obj!._objectID = objectID
-            obj!._managedObjectContext = self
-
-            obj!.awakeFromFetch()
-            _registerObject(obj!)
+            obj = _registerFault(for: objectID)
         }
         // NOTE: an already-registered object is returned as-is. Refaulting it
         // here (the old behavior) discarded its cached values, so reading a
         // relationship with N members caused N store round-trips.
 
         return obj!
+    }
+
+    /// A new object for that ID, registered in the context as a fault: the
+    /// store is not asked for its row until something reads it.
+    func _registerFault(for objectID: NSManagedObjectID) -> NSManagedObject {
+        //FIX: let objectClass = NSClassFromString(objectID.entity.name!) as! NSManagedObject.Type -> Doesn't work on Linux
+        let objectClass = _MIOCoreClassFromString(objectID.entity.name!) as! NSManagedObject.Type
+        let obj = objectClass.init()
+        obj._objectID = objectID
+        obj._managedObjectContext = self
+
+        obj.awakeFromFetch()
+        _registerObject(obj)
+        return obj
+    }
+
+    /* returns the object for the specified ID if it is registered in the context already or nil. It never performs I/O. */
+    open func registeredObject(for objectID: NSManagedObjectID) -> NSManagedObject? {
+        // A dead weak box counts as unregistered
+        return objectsByID[objectID.uriString]?.object
+    }
+
+    /* returns the object for the specified ID, registered in the context or not.  An object that is not registered yet comes back as a fault and the store is not asked for it: the row is assumed to exist, and if it does not, the object fails when its values are read. */
+    open func object(with objectID: NSManagedObjectID) -> NSManagedObject {
+        if let obj = objectsByID[objectID.uriString]?.object { return obj }
+        return _registerFault(for: objectID)
+    }
+
+    /* Merges into each context the changes someone else made to the store's rows, given as object IDs: a dictionary with NSInsertedObjectsKey, NSUpdatedObjectsKey and NSDeletedObjectsKey, each an array (or set) of NSManagedObjectID.
+
+       Per context, as Apple's Core Data does:
+       - inserted: an object that is not in the context yet comes in as a fault. One that is there already is refreshed.
+       - updated: an object that is in the context is refreshed, so its next read loads the new row. Its unsaved changes stay on top. One that is not in the context is left out.
+       - deleted: an object that is in the context becomes a pending delete (isDeleted, deletedObjects). The next save clears it without sending it to the store, where the row is gone already. Delete rules do not run for it: whoever deleted the row applied them. One that is not in the context is left out.
+
+       A context that was touched posts NSManagedObjectContextObjectsDidChange with the objects under NSInsertedObjectsKey, NSRefreshedObjectsKey and NSDeletedObjectsKey. */
+    open class func mergeChanges(fromRemoteContextSave changeNotificationData: [AnyHashable : Any], into contexts: [NSManagedObjectContext]) {
+
+        func objectIDs(_ key: String) -> [NSManagedObjectID] {
+            guard let value = changeNotificationData[key] else { return [] }
+            if let ids = value as? [NSManagedObjectID] { return ids }
+            if let ids = value as? Set<NSManagedObjectID> { return Array(ids) }
+            Log.warning("mergeChanges(fromRemoteContextSave:): \(key) is not a list of NSManagedObjectID and is ignored")
+            return []
+        }
+
+        let inserted = objectIDs(NSInsertedObjectsKey)
+        let updated = objectIDs(NSUpdatedObjectsKey)
+        let deleted = objectIDs(NSDeletedObjectsKey)
+        if inserted.isEmpty && updated.isEmpty && deleted.isEmpty { return }
+
+        for context in contexts {
+            context.performAndWait {
+                context._mergeRemoteChanges(inserted: inserted, updated: updated, deleted: deleted)
+            }
+        }
+    }
+
+    /// Objects whose row someone else deleted (mergeChanges). They are pending
+    /// deletes for the context, but the store must not be asked to delete
+    /// them again.
+    var _remotelyDeletedObjects: Set<NSManagedObject> = Set()
+
+    func _deleteRemotely(_ object: NSManagedObject) {
+        // An unsaved insert has no row anyone else could have deleted
+        if insertedObjects.contains(object) { return }
+
+        // Its unsaved changes have no row to go to
+        object._changedValues = [:]
+        object._unresolvedRelationshipKeys = Set()
+        if updatedObjects.remove(object) != nil { object._setIsUpdated(false) }
+
+        // The flag alone, not _setIsDeleted: that one runs the delete rules,
+        // which would write to the related rows a second time
+        object._isDeleted = true
+        deletedObjects.insert(object)
+        _remotelyDeletedObjects.insert(object)
+    }
+
+    func _mergeRemoteChanges(inserted: [NSManagedObjectID], updated: [NSManagedObjectID], deleted: [NSManagedObjectID]) {
+
+        // Only the rows of this context's own stores mean something here
+        func belongs(_ objectID: NSManagedObjectID) -> Bool {
+            return objectID.persistentStore?.persistentStoreCoordinator === persistentStoreCoordinator
+        }
+
+        var insertedObjects = Set<NSManagedObject>()
+        var refreshedObjects = Set<NSManagedObject>()
+        var deletedObjects = Set<NSManagedObject>()
+
+        for objectID in inserted where belongs(objectID) {
+            if let obj = registeredObject(for: objectID) {
+                if obj.isDeleted { continue }
+                refresh(obj, mergeChanges: true)
+                insertedObjects.insert(obj)
+            }
+            else {
+                insertedObjects.insert(_registerFault(for: objectID))
+            }
+        }
+
+        for objectID in updated {
+            guard let obj = registeredObject(for: objectID), obj.isDeleted == false else { continue }
+            refresh(obj, mergeChanges: true)
+            refreshedObjects.insert(obj)
+        }
+
+        for objectID in deleted {
+            guard let obj = registeredObject(for: objectID), obj.isDeleted == false else { continue }
+            _deleteRemotely(obj)
+            deletedObjects.insert(obj)
+        }
+
+        if insertedObjects.isEmpty && refreshedObjects.isEmpty && deletedObjects.isEmpty { return }
+
+        #if !os(WASI) // wasm Foundation lacks the legacy Notification.Name post API
+        var userInfo: [AnyHashable : Any] = [:]
+        if insertedObjects.isEmpty == false { userInfo[NSInsertedObjectsKey] = insertedObjects }
+        if refreshedObjects.isEmpty == false { userInfo[NSRefreshedObjectsKey] = refreshedObjects }
+        if deletedObjects.isEmpty == false { userInfo[NSDeletedObjectsKey] = deletedObjects }
+        NotificationCenter.default.post(name: .NSManagedObjectContextObjectsDidChange, object: self, userInfo: userInfo)
+        #endif
     }
     
     
@@ -593,7 +714,10 @@ open class NSManagedObjectContext : NSObject
         // Changes built on relationships the store could not load. Not model
         // validation, so CORE_DATA_VALIDATES_ON_SAVE=false does not skip it:
         // the store would diff the partial set and drop stored members.
-        for obj in updatedObjects.union(deletedObjects) {
+        // Rows someone else deleted are not validated and not sent to the store
+        let storeDeletedObjects = deletedObjects.subtracting(_remotelyDeletedObjects)
+
+        for obj in updatedObjects.union(storeDeletedObjects) {
             obj._validateResolvedRelationships(errors: &errors)
         }
 
@@ -606,7 +730,7 @@ open class NSManagedObjectContext : NSObject
                 obj._validateMandatoryProperties(changedKeysOnly: true, errors: &errors)
                 do { try obj.validateForUpdate() } catch { errors.append(error) }
             }
-            for obj in deletedObjects {
+            for obj in storeDeletedObjects {
                 obj._validateDeleteRules(errors: &errors)
                 do { try obj.validateForDelete() } catch { errors.append(error) }
             }
@@ -636,8 +760,10 @@ open class NSManagedObjectContext : NSObject
         let deleted = deletedObjects
 
         // 3. Save to persistent store
-        let store = persistentStoreCoordinator!.persistentStores[0]
-        try store.save(insertedObjects: insertedObjects, updatedObjects: updatedObjects, deletedObjects: deletedObjects, context: self)
+        if insertedObjects.isEmpty == false || updatedObjects.isEmpty == false || storeDeletedObjects.isEmpty == false {
+            let store = persistentStoreCoordinator!.persistentStores[0]
+            try store.save(insertedObjects: insertedObjects, updatedObjects: updatedObjects, deletedObjects: storeDeletedObjects, context: self)
+        }
 
         // 4. Commit in-memory state
         for obj in inserted {
@@ -658,6 +784,7 @@ open class NSManagedObjectContext : NSObject
         insertedObjects = Set()
         updatedObjects = Set()
         deletedObjects = Set()
+        _remotelyDeletedObjects = Set()
 
         // 5. didSave hooks and notification
         for obj in inserted { obj.didSave() }
@@ -807,6 +934,7 @@ open class NSManagedObjectContext : NSObject
         insertedObjects = Set()
         updatedObjects = Set()
         deletedObjects = Set()
+        _remotelyDeletedObjects = Set()
     }
     
     
